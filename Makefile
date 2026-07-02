@@ -9,6 +9,8 @@
 # Compiler settings
 CXX = g++
 APP := OrinVideoSender
+CAMERA_BACKENDS ?= zed
+WITH_ZMQ ?= 0
 
 ###############################################################################
 # WebCam
@@ -22,11 +24,11 @@ APP := OrinVideoSender
 # ZED
 
 # TCP w/o asio -- pass
-SRCS := \
+SRCS ?= \
  	main_zed_tcp.cpp
 
-#SRCS := \
-	main_zed_tcp_zmq.cpp
+# To use the ZMQ sender variant:
+#   make SRCS=main_zed_tcp_zmq.cpp WITH_ZMQ=1
 
 # # TCP with asio -- pass
 # SRCS := \
@@ -46,11 +48,27 @@ OBJS := $(SRCS:.cpp=.o)
 # Include paths
 CPPFLAGS := -std=c++11 \
 	-I./asio-1.30.2/include \
-	-I/usr/local/zed/include \
 	-I/usr/include/opencv4 \
-	-I/usr/local/cuda/include \
-	$(shell pkg-config --cflags gstreamer-1.0 gstreamer-app-1.0 glib-2.0 2>/dev/null || echo "") \
-	$(shell pkg-config --cflags libzmq 2>/dev/null || echo "")
+	$(shell pkg-config --cflags gstreamer-1.0 gstreamer-app-1.0 glib-2.0 2>/dev/null || echo "")
+
+ifneq (,$(findstring zed,$(CAMERA_BACKENDS)))
+CPPFLAGS += -DWITH_ZED=1 \
+	-I/usr/local/zed/include \
+	-I/usr/local/cuda/include
+else
+CPPFLAGS += -DWITH_ZED=0
+endif
+
+ifneq (,$(findstring realsense,$(CAMERA_BACKENDS)))
+CPPFLAGS += -DWITH_REALSENSE=1 \
+	$(shell pkg-config --cflags realsense2 2>/dev/null || echo "")
+else
+CPPFLAGS += -DWITH_REALSENSE=0
+endif
+
+ifneq ($(WITH_ZMQ),0)
+CPPFLAGS += $(shell pkg-config --cflags libzmq 2>/dev/null || echo "")
+endif
 
 # Compiler flags
 CXXFLAGS := -Wall -Wextra -O2 -g
@@ -59,26 +77,35 @@ CXXFLAGS := -Wall -Wextra -O2 -g
 CXXFLAGS += $(shell pkg-config --cflags libavcodec libavformat libavutil libswscale libavdevice 2>/dev/null || echo "")
 
 # Library paths and libraries
-LDFLAGS := -L/usr/local/zed/lib \
-	-L/usr/local/cuda/lib64
-	# -L/usr/lib/aarch64-linux-gnu
+LDFLAGS :=
 
 # FFmpeg libraries (must come first to avoid conflicts)
 LDFLAGS += $(shell pkg-config --libs libavcodec libavformat libavutil libswscale libavdevice 2>/dev/null || echo "-lavcodec -lavformat -lavutil -lswscale -lavdevice")
 
 # Core libraries
-LDFLAGS += -lsl_zed \
-	-lcuda -lcudart \
-	-lopencv_core -lopencv_imgproc -lopencv_videoio -lopencv_imgcodecs \
+LDFLAGS += -lopencv_core -lopencv_imgproc -lopencv_videoio -lopencv_imgcodecs \
 	-lssl -lcrypto \
 	-lpthread \
 	-lstdc++
+
+ifneq (,$(findstring zed,$(CAMERA_BACKENDS)))
+LDFLAGS += -L/usr/local/zed/lib \
+	-L/usr/local/cuda/lib64 \
+	-lsl_zed \
+	-lcuda -lcudart
+endif
+
+ifneq (,$(findstring realsense,$(CAMERA_BACKENDS)))
+LDFLAGS += $(shell pkg-config --libs realsense2 2>/dev/null || echo "-lrealsense2")
+endif
 
 # GStreamer libraries
 LDFLAGS += $(shell pkg-config --libs gstreamer-1.0 gstreamer-app-1.0 glib-2.0 2>/dev/null || echo "-lgstreamer-1.0 -lgstapp-1.0 -lglib-2.0")
 
 # ZMQ library
+ifneq ($(WITH_ZMQ),0)
 LDFLAGS += $(shell pkg-config --libs libzmq 2>/dev/null || echo "-lzmq")
+endif
 
 all: $(APP)
 

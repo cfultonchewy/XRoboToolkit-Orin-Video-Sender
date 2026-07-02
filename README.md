@@ -8,7 +8,7 @@ Video Previewer/Encoder/Sender on Nvidia Jetson Orin Platform
 
 ## Features
 
-- Support Webcam and ZED cameras
+- Support Webcam, ZED, and Intel RealSense D435i cameras
 - Preview
 - H264 Encoding (via GStreamer)
 - TCP/UDP sending w/ and w/o ASIO
@@ -23,10 +23,21 @@ Video Previewer/Encoder/Sender on Nvidia Jetson Orin Platform
 # Update `Makefile` to choose the protocol [TCP/UDP], camera type [Webcam/ZED], w/ or w/o ASIO.
 # Default: TCP w/o asio.
 
-# install zmq
+# install optional dependencies
 sudo apt-get install libzmq3-dev
+# D435i support also requires librealsense2 development headers/libraries.
+# Follow Intel RealSense installation instructions for Jetson/Ubuntu, then verify:
+pkg-config --modversion realsense2
 
 make
+
+# Build a D435i/G1 sender without ZED SDK dependencies
+make clean
+make CAMERA_BACKENDS=realsense
+
+# Build both ZED and D435i support into one binary
+make clean
+make CAMERA_BACKENDS="zed realsense"
 
 ./OrinVideoSender --help
 
@@ -40,6 +51,14 @@ make
 # Direct send the video stream # 192.168.1.176 is the VR headset IP
 # Add `--preview` to show the video on Orin if necessary 
 ./OrinVideoSender --send --server 192.168.1.176 --port 12345
+
+# Direct send a D435i stream. This publishes 1280x480 side-by-side video:
+# infrared left/right by default, with duplicated RGB fallback if IR stereo
+# cannot be opened.
+./OrinVideoSender --send --camera D435I --server 192.168.1.176 --port 12345
+
+# In the XRoboToolkit Unity/PICO app, select the `D435I` video source. The
+# headset sends the same OPEN_CAMERA protocol as ZED, with camera type `D435I`.
 ```
 
 ## One More Thing 

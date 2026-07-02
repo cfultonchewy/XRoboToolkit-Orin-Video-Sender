@@ -1,9 +1,10 @@
 #include <atomic>
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <cctype>
 #include <csignal>
 #include <cstring>
-#include <glib-unix.h>
 #include <gst/app/gstappsink.h>
 #include <gst/app/gstappsrc.h>
 #include <gst/gst.h>
@@ -12,11 +13,26 @@
 #include <mutex>
 #include <opencv2/opencv.hpp>
 #include <openssl/md5.h>
-#include <sl/Camera.hpp>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
+
+#ifndef WITH_ZED
+#define WITH_ZED 1
+#endif
+
+#ifndef WITH_REALSENSE
+#define WITH_REALSENSE 0
+#endif
+
+#if WITH_ZED
+#include <sl/Camera.hpp>
+#endif
+
+#if WITH_REALSENSE
+#include <librealsense2/rs.hpp>
+#endif
 
 #include "network_helper.hpp"
 
@@ -213,6 +229,86 @@ std::unique_ptr<TCPClient> sender_ptr;
 std::unique_ptr<TCPServer> server_ptr;
 std::string send_to_server = "";
 int send_to_port = 0;
+std::string direct_camera_type = "ZED";
+
+std::string uppercase(std::string value) {
+  std::transform(value.begin(), value.end(), value.begin(),
+                 [](unsigned char c) { return std::toupper(c); });
+  return value;
+}
+
+bool isZedCamera(const std::string &camera) {
+  const std::string normalized = uppercase(camera);
+  return normalized == "ZED" || normalized == "ZEDMINI" ||
+         normalized == "ZED_MINI";
+}
+
+bool isD435iCamera(const std::string &camera) {
+  const std::string normalized = uppercase(camera);
+  return normalized == "D435I" || normalized == "D435I_IR" ||
+         normalized == "D435I_STEREO" || normalized == "D435I_COLOR" ||
+         normalized == "REALSENSE" || normalized == "REALSENSE_D435I" ||
+         normalized == "REALSENSE_COLOR";
+}
+
+bool isD435iColorMode(const std::string &camera) {
+  const std::string normalized = uppercase(camera);
+  return normalized.find("COLOR") != std::string::npos ||
+         normalized.find("RGB") != std::string::npos;
+}
+
+bool isSupportedCamera(const std::string &camera) {
+#if WITH_ZED
+  if (isZedCamera(camera)) {
+    return true;
+  }
+#endif
+#if WITH_REALSENSE
+  if (isD435iCamera(camera)) {
+    return true;
+  }
+#endif
+  return false;
+}
+
+std::string supportedCameraNames() {
+  std::string names;
+#if WITH_ZED
+  names += "ZED";
+#endif
+#if WITH_REALSENSE
+  if (!names.empty()) {
+    names += ", ";
+  }
+  names += "D435I";
+#endif
+  if (names.empty()) {
+    names = "none";
+  }
+  return names;
+}
+
+void applyDefaultCameraConfig(CameraRequestData &config,
+                              const std::string &camera_type) {
+  config.camera = camera_type;
+  config.enableMvHevc = 0;
+  config.renderMode = 0;
+  config.ip = send_to_server;
+  config.port = send_to_port;
+
+  if (isD435iCamera(camera_type)) {
+    config.width = 1280;
+    config.height = 480;
+    config.fps = 30;
+    config.bitrate = 4000000;
+    return;
+  }
+
+  config.width = 2560;
+  config.height = 720;
+  config.fps = 60;
+  config.bitrate = 4000000;
+}
 
 bool initialize_sender() {
   int retry = 10;
@@ -388,6 +484,7 @@ void handle_sigint(int) {
   streaming_cv.notify_all();
 }
 
+#if WITH_ZED
 // Reference:
 // https://github.com/stereolabs/zed-sdk/blob/master/object%20detection/birds%20eye%20viewer/cpp/include/utils.hpp#L82-L106
 inline cv::Mat slMat2cvMat(sl::Mat &input) {
@@ -425,6 +522,182 @@ inline cv::Mat slMat2cvMat(sl::Mat &input) {
   return cv::Mat(input.getHeight(), input.getWidth(), cv_type,
                  input.getPtr<sl::uchar1>(sl::MEM::CPU));
 }
+#endif
+
+bool pushFrameToEncoder(GstElement *appsrc, const cv::Mat &frame,
+                        int frame_id, int fps) {
+  if (!appsrc || frame.empty() || !frame.data) {
+    return false;
+  }
+
+  cv::Mat bgra_frame;
+  if (frame.channels() == 4) {
+    bgra_frame = frame;
+  } else if (frame.channels() == 3) {
+    cv::cvtColor(frame, bgra_frame, cv::COLOR_BGR2BGRA);
+  } else if (frame.channels() == 1) {
+    cv::cvtColor(frame, bgra_frame, cv::COLOR_GRAY2BGRA);
+  } else {
+    std::cerr << "Unsupported frame channel count: " << frame.channels()
+              << std::endl;
+    return false;
+  }
+
+  if (!bgra_frame.isContinuous()) {
+    bgra_frame = bgra_frame.clone();
+  }
+
+  GstBuffer *buffer = gst_buffer_new_allocate(
+      nullptr, bgra_frame.total() * bgra_frame.elemSize(), nullptr);
+  if (!buffer) {
+    std::cerr << "Failed to allocate GStreamer buffer" << std::endl;
+    return false;
+  }
+
+  GstMapInfo map;
+  if (!gst_buffer_map(buffer, &map, GST_MAP_WRITE)) {
+    std::cerr << "Failed to map GStreamer buffer" << std::endl;
+    gst_buffer_unref(buffer);
+    return false;
+  }
+
+  memcpy(map.data, bgra_frame.data, bgra_frame.total() * bgra_frame.elemSize());
+  gst_buffer_unmap(buffer, &map);
+
+  const int stream_fps = fps > 0 ? fps : 30;
+  GST_BUFFER_PTS(buffer) =
+      gst_util_uint64_scale(frame_id, GST_SECOND, stream_fps);
+  GST_BUFFER_DURATION(buffer) =
+      gst_util_uint64_scale(1, GST_SECOND, stream_fps);
+
+  GstFlowReturn flow = gst_app_src_push_buffer(GST_APP_SRC(appsrc), buffer);
+  if (flow != GST_FLOW_OK) {
+    std::cerr << "Failed to push frame to encoder, flow=" << flow << std::endl;
+    return false;
+  }
+
+  return true;
+}
+
+#if WITH_REALSENSE
+cv::Mat realSenseFrameToBgra(const rs2::video_frame &frame) {
+  const int width = frame.get_width();
+  const int height = frame.get_height();
+  const int stride = frame.get_stride_in_bytes();
+  const rs2_format format = frame.get_profile().format();
+  void *data = const_cast<void *>(frame.get_data());
+
+  cv::Mat bgra;
+  switch (format) {
+  case RS2_FORMAT_Y8: {
+    cv::Mat gray(height, width, CV_8UC1, data, stride);
+    cv::cvtColor(gray, bgra, cv::COLOR_GRAY2BGRA);
+    break;
+  }
+  case RS2_FORMAT_RGB8: {
+    cv::Mat rgb(height, width, CV_8UC3, data, stride);
+    cv::cvtColor(rgb, bgra, cv::COLOR_RGB2BGRA);
+    break;
+  }
+  case RS2_FORMAT_BGR8: {
+    cv::Mat bgr(height, width, CV_8UC3, data, stride);
+    cv::cvtColor(bgr, bgra, cv::COLOR_BGR2BGRA);
+    break;
+  }
+  case RS2_FORMAT_RGBA8: {
+    cv::Mat rgba(height, width, CV_8UC4, data, stride);
+    cv::cvtColor(rgba, bgra, cv::COLOR_RGBA2BGRA);
+    break;
+  }
+  case RS2_FORMAT_BGRA8: {
+    cv::Mat existing_bgra(height, width, CV_8UC4, data, stride);
+    bgra = existing_bgra.clone();
+    break;
+  }
+  default:
+    throw std::runtime_error("Unsupported RealSense frame format");
+  }
+
+  return bgra;
+}
+
+cv::Mat resizeForEye(const cv::Mat &image, int eye_width, int height) {
+  if (image.cols == eye_width && image.rows == height) {
+    return image;
+  }
+
+  cv::Mat resized;
+  cv::resize(image, resized, cv::Size(eye_width, height), 0, 0,
+             cv::INTER_LINEAR);
+  return resized;
+}
+
+cv::Mat makeSideBySideFrame(const cv::Mat &left, const cv::Mat &right,
+                            int output_width, int output_height) {
+  const int eye_width = std::max(1, output_width / 2);
+  cv::Mat left_resized = resizeForEye(left, eye_width, output_height);
+  cv::Mat right_resized = resizeForEye(right, eye_width, output_height);
+
+  cv::Mat side_by_side;
+  cv::hconcat(left_resized, right_resized, side_by_side);
+
+  if (side_by_side.cols != output_width || side_by_side.rows != output_height) {
+    cv::Mat corrected;
+    cv::resize(side_by_side, corrected, cv::Size(output_width, output_height),
+               0, 0, cv::INTER_LINEAR);
+    return corrected;
+  }
+
+  return side_by_side;
+}
+
+bool startRealSensePipeline(rs2::pipeline &pipeline,
+                            const CameraRequestData &config,
+                            bool &color_duplicate_mode) {
+  const int output_width = config.width > 0 ? config.width : 1280;
+  const int output_height = config.height > 0 ? config.height : 480;
+  const int fps = config.fps > 0 ? config.fps : 30;
+  const int eye_width = std::max(1, output_width / 2);
+
+  color_duplicate_mode = isD435iColorMode(config.camera);
+
+  if (!color_duplicate_mode) {
+    try {
+      rs2::config rs_config;
+      rs_config.enable_stream(RS2_STREAM_INFRARED, 1, eye_width, output_height,
+                              RS2_FORMAT_Y8, fps);
+      rs_config.enable_stream(RS2_STREAM_INFRARED, 2, eye_width, output_height,
+                              RS2_FORMAT_Y8, fps);
+      pipeline.start(rs_config);
+      std::cout << "Started D435i infrared stereo stream at " << eye_width
+                << "x" << output_height << "@" << fps << " per eye"
+                << std::endl;
+      return true;
+    } catch (const rs2::error &e) {
+      std::cerr << "Failed to start D435i infrared stereo stream: "
+                << e.what() << ". Falling back to duplicated color stream."
+                << std::endl;
+      color_duplicate_mode = true;
+    }
+  }
+
+  try {
+    rs2::config rs_config;
+    rs_config.enable_stream(RS2_STREAM_COLOR, eye_width, output_height,
+                            RS2_FORMAT_RGB8, fps);
+    pipeline.start(rs_config);
+    std::cout << "Started D435i color stream at " << eye_width << "x"
+              << output_height << "@" << fps
+              << " duplicated into both eyes" << std::endl;
+    return true;
+  } catch (const rs2::error &e) {
+    std::cerr << "Failed to start D435i color stream: " << e.what()
+              << std::endl;
+  }
+
+  return false;
+}
+#endif
 
 GstFlowReturn on_new_sample(GstAppSink *sink, gpointer user_data) {
   GstSample *sample = gst_app_sink_pull_sample(sink);
@@ -487,10 +760,11 @@ void handleOpenCamera(const std::vector<uint8_t> &data) {
               << ", Bitrate: " << cameraConfig.bitrate
               << ", IP: " << cameraConfig.ip << ", Port: " << cameraConfig.port
               << ", type: " << cameraConfig.camera << std::endl;
-    // Do nothing if the type is not "ZED"
-    if (cameraConfig.camera != "ZED") {
+    // Do nothing if this binary was not built with the requested backend.
+    if (!isSupportedCamera(cameraConfig.camera)) {
       std::cout << "Unsupported camera type: " << cameraConfig.camera
-                << ". Only 'ZED' is supported." << std::endl;
+                << ". Built backends: " << supportedCameraNames() << "."
+                << std::endl;
       return;
     }
 
@@ -524,6 +798,7 @@ void handleOpenCamera(const std::vector<uint8_t> &data) {
 }
 
 void handleCloseCamera(const std::vector<uint8_t> &data) {
+  (void)data;
   std::cout << "Handling CLOSE_CAMERA command" << std::endl;
   stopStreamingThread();
 }
@@ -595,7 +870,9 @@ std::string buildPipelineString(const CameraRequestData &config,
   return pipeline_str;
 }
 
+#if WITH_ZED
 void updateZedConfiguration(sl::Camera &zed, const CameraRequestData &config) {
+  (void)zed;
   // Map resolution
   sl::RESOLUTION resolution = sl::RESOLUTION::HD720; // default
   if (config.width == 1920 && config.height == 1080) {
@@ -605,6 +882,7 @@ void updateZedConfiguration(sl::Camera &zed, const CameraRequestData &config) {
   } else if (config.width == 2208 && config.height == 1242) {
     resolution = sl::RESOLUTION::HD2K;
   }
+  (void)resolution;
 
   // Note: In a real implementation, you might need to restart the camera
   // with new parameters. For now, this is informational.
@@ -616,6 +894,7 @@ void updateZedConfiguration(sl::Camera &zed, const CameraRequestData &config) {
   std::cout << "  HEVC: " << (config.enableMvHevc ? "enabled" : "disabled")
             << std::endl;
 }
+#endif
 
 int main(int argc, char *argv[]) {
   gst_init(&argc, &argv);
@@ -640,6 +919,8 @@ int main(int argc, char *argv[]) {
       send_to_server = argv[++i];
     } else if (arg == "--port" && i + 1 < argc) {
       send_to_port = std::stoi(argv[++i]);
+    } else if (arg == "--camera" && i + 1 < argc) {
+      direct_camera_type = argv[++i];
     } else if (arg == "--help") {
       std::cout << "Usage: " << argv[0] << " [options]\n";
       std::cout << "Options:\n";
@@ -649,7 +930,14 @@ int main(int argc, char *argv[]) {
       std::cout << "  --send         Send video stream directly to server\n";
       std::cout << "  --server IP    Server IP address\n";
       std::cout << "  --port PORT    Server port\n";
+      std::cout << "  --camera TYPE  Direct-send camera type. Built backends: "
+                << supportedCameraNames() << "\n";
       std::cout << "  --help         Show this help message\n";
+      std::cout << "Examples:\n";
+      std::cout << "  " << argv[0]
+                << " --listen 192.168.1.153:13579\n";
+      std::cout << "  " << argv[0]
+                << " --send --camera D435I --server 192.168.1.176 --port 12345\n";
       return 0;
     }
   }
@@ -668,6 +956,13 @@ int main(int argc, char *argv[]) {
     return -1;
   }
 
+  if (send_enabled_mode && !isSupportedCamera(direct_camera_type)) {
+    std::cerr << "Error: camera type '" << direct_camera_type
+              << "' is not built into this binary. Built backends: "
+              << supportedCameraNames() << "." << std::endl;
+    return -1;
+  }
+
   if (send_enabled_mode) {
     std::cout << "Starting direct video streaming to " << send_to_server << ":"
               << send_to_port << "..." << std::endl;
@@ -678,15 +973,7 @@ int main(int argc, char *argv[]) {
     // Set up default camera configuration for direct streaming
     {
       std::lock_guard<std::mutex> lock(config_mutex);
-      current_camera_config.width = 2560;
-      current_camera_config.height = 720;
-      current_camera_config.fps = 60;
-      current_camera_config.bitrate = 4000000;
-      current_camera_config.enableMvHevc = 0;
-      current_camera_config.renderMode = 0;
-      current_camera_config.camera = "ZED";
-      current_camera_config.ip = send_to_server;
-      current_camera_config.port = send_to_port;
+      applyDefaultCameraConfig(current_camera_config, direct_camera_type);
     }
 
     // Start streaming directly
@@ -734,6 +1021,20 @@ void streamingThreadFunction() {
   std::cout << "Streaming thread started" << std::endl;
 
   try {
+    // Get camera configuration safely
+    CameraRequestData config;
+    {
+      std::lock_guard<std::mutex> lock(config_mutex);
+      config = current_camera_config;
+    }
+
+    if (!isSupportedCamera(config.camera)) {
+      std::cerr << "Cannot stream unsupported camera type '" << config.camera
+                << "'. Built backends: " << supportedCameraNames() << "."
+                << std::endl;
+      return;
+    }
+
     // Initialize sender
     if (!initialize_sender()) {
       std::cerr << "Failed to initialize sender, streaming thread stopping"
@@ -745,19 +1046,58 @@ void streamingThreadFunction() {
     encoding_enabled.store(true);
     send_enabled.store(true);
 
-    // Initialize ZED camera
-    sl::Camera zed;
-    sl::InitParameters init_params;
+    // Build GStreamer pipeline
+    if (config.width <= 0 || config.height <= 0 || config.fps <= 0 ||
+        config.bitrate <= 0) {
+      applyDefaultCameraConfig(config, config.camera);
+    }
+    std::string pipeline_str =
+        buildPipelineString(config, preview_enabled.load());
+    std::cout << "Pipeline from command: " << pipeline_str << std::endl;
 
-    // Get camera configuration safely
-    CameraRequestData config;
-    {
-      std::lock_guard<std::mutex> lock(config_mutex);
-      config = current_camera_config;
+    // Launch pipeline
+    GError *error = nullptr;
+    GstElement *pipeline = gst_parse_launch(pipeline_str.c_str(), &error);
+    if (!pipeline) {
+      std::cerr << "Failed to create pipeline in streaming thread";
+      if (error && error->message) {
+        std::cerr << ": " << error->message;
+      }
+      std::cerr << std::endl;
+      if (error) {
+        g_clear_error(&error);
+      }
+      return;
     }
 
-    // Configure ZED based on received config
-    if (config.width > 0 && config.height > 0) {
+    // Bind appsrc/appsink
+    GstElement *appsrc = gst_bin_get_by_name(GST_BIN(pipeline), "mysource");
+    GstElement *appsink = gst_bin_get_by_name(GST_BIN(pipeline), "mysink");
+    if (!appsrc || !appsink) {
+      std::cerr << "Failed to bind GStreamer appsrc/appsink" << std::endl;
+      if (appsrc) {
+        gst_object_unref(appsrc);
+      }
+      if (appsink) {
+        gst_object_unref(appsink);
+      }
+      gst_element_set_state(pipeline, GST_STATE_NULL);
+      gst_object_unref(pipeline);
+      return;
+    }
+
+    g_signal_connect(appsink, "new-sample", G_CALLBACK(on_new_sample), nullptr);
+    gst_element_set_state(pipeline, GST_STATE_PLAYING);
+
+    int frame_id = 0;
+    std::cout << "Starting " << config.camera << " streaming loop..."
+              << std::endl;
+
+    if (isZedCamera(config.camera)) {
+#if WITH_ZED
+      sl::Camera zed;
+      sl::InitParameters init_params;
+
       if (config.width == 1920 && config.height == 1080) {
         init_params.camera_resolution = sl::RESOLUTION::HD1080;
       } else if (config.width == 1280 && config.height == 720) {
@@ -765,102 +1105,81 @@ void streamingThreadFunction() {
       } else if (config.width == 2208 && config.height == 1242) {
         init_params.camera_resolution = sl::RESOLUTION::HD2K;
       } else {
-        init_params.camera_resolution = sl::RESOLUTION::HD720; // default
+        init_params.camera_resolution = sl::RESOLUTION::HD720;
       }
+      init_params.camera_fps = config.fps > 0 ? config.fps : 60;
 
-      if (config.fps > 0) {
-        init_params.camera_fps = config.fps;
+      if (zed.open(init_params) != sl::ERROR_CODE::SUCCESS) {
+        std::cerr << "Failed to open ZED camera in streaming thread"
+                  << std::endl;
       } else {
-        init_params.camera_fps = 60; // default
-      }
-    } else {
-      // Use default values if no config
-      init_params.camera_resolution = sl::RESOLUTION::HD720;
-      init_params.camera_fps = 60;
-    }
+        sl::Mat zed_image;
+        while (streaming_active.load() && !stop_requested.load()) {
+          if (zed.grab() == sl::ERROR_CODE::SUCCESS) {
+            zed.retrieveImage(zed_image, sl::VIEW::SIDE_BY_SIDE);
+            cv::Mat cv_image = slMat2cvMat(zed_image);
 
-    if (zed.open(init_params) != sl::ERROR_CODE::SUCCESS) {
-      std::cerr << "Failed to open ZED camera in streaming thread" << std::endl;
-      return;
-    }
-
-    // Build GStreamer pipeline
-    std::string pipeline_str;
-    if (config.width > 0 && config.height > 0) {
-      pipeline_str = buildPipelineString(config, preview_enabled.load());
-      std::cout << "Pipeline from command: " << pipeline_str << std::endl;
-    } else {
-      // Default pipeline
-      if (preview_enabled.load()) {
-        pipeline_str =
-            "appsrc name=mysource is-live=true format=time "
-            "caps=video/x-raw,format=BGRA,width=2560,height=720,framerate=60/1 "
-            "! "
-            "videoconvert ! nvvidconv ! video/x-raw(memory:NVMM),format=NV12 ! "
-            "tee name=t "
-            "t. ! queue ! nvv4l2h264enc maxperf-enable=1 insert-sps-pps=true "
-            "idrinterval=15 bitrate=4000000 ! h264parse ! appsink name=mysink "
-            "emit-signals=true sync=false "
-            "t. ! queue ! nvvidconv ! videoconvert ! autovideosink sync=false ";
-      } else {
-        pipeline_str =
-            "appsrc name=mysource is-live=true format=time "
-            "caps=video/x-raw,format=BGRA,width=2560,height=720,framerate=60/1 "
-            "! "
-            "videoconvert ! nvvidconv ! video/x-raw(memory:NVMM),format=NV12 ! "
-            "tee name=t "
-            "t. ! queue ! nvv4l2h264enc maxperf-enable=1 insert-sps-pps=true "
-            "idrinterval=15 bitrate=4000000 ! h264parse ! appsink name=mysink "
-            "emit-signals=true sync=false ";
-      }
-    }
-
-    // Launch pipeline
-    GError *error = nullptr;
-    GstElement *pipeline = gst_parse_launch(pipeline_str.c_str(), &error);
-    if (!pipeline) {
-      std::cerr << "Failed to create pipeline in streaming thread: "
-                << error->message << std::endl;
-      g_clear_error(&error);
-      zed.close();
-      return;
-    }
-
-    // Bind appsrc/appsink
-    GstElement *appsrc = gst_bin_get_by_name(GST_BIN(pipeline), "mysource");
-    GstElement *appsink = gst_bin_get_by_name(GST_BIN(pipeline), "mysink");
-
-    g_signal_connect(appsink, "new-sample", G_CALLBACK(on_new_sample), nullptr);
-    gst_element_set_state(pipeline, GST_STATE_PLAYING);
-
-    sl::Mat zed_image;
-    int frame_id = 0;
-
-    std::cout << "Starting streaming loop..." << std::endl;
-    while (streaming_active.load() && !stop_requested.load()) {
-      if (zed.grab() == sl::ERROR_CODE::SUCCESS) {
-        zed.retrieveImage(zed_image, sl::VIEW::SIDE_BY_SIDE);
-        cv::Mat cv_image = slMat2cvMat(zed_image);
-
-        if (encoding_enabled.load()) {
-
-          GstBuffer *buffer = gst_buffer_new_allocate(
-              nullptr, cv_image.total() * cv_image.elemSize(), nullptr);
-          GstMapInfo map;
-          gst_buffer_map(buffer, &map, GST_MAP_WRITE);
-          memcpy(map.data, cv_image.data,
-                 cv_image.total() * cv_image.elemSize());
-          gst_buffer_unmap(buffer, &map);
-
-          GST_BUFFER_PTS(buffer) =
-              gst_util_uint64_scale(frame_id, GST_SECOND, 60);
-          GST_BUFFER_DURATION(buffer) =
-              gst_util_uint64_scale(1, GST_SECOND, 60);
-          gst_app_src_push_buffer(GST_APP_SRC(appsrc), buffer);
-
-          frame_id++;
+            if (encoding_enabled.load() &&
+                pushFrameToEncoder(appsrc, cv_image, frame_id, config.fps)) {
+              frame_id++;
+            }
+          }
         }
+        zed.close();
       }
+#else
+      std::cerr << "ZED support was not compiled into this binary" << std::endl;
+#endif
+    } else if (isD435iCamera(config.camera)) {
+#if WITH_REALSENSE
+      rs2::pipeline rs_pipeline;
+      bool color_duplicate_mode = false;
+
+      if (!startRealSensePipeline(rs_pipeline, config, color_duplicate_mode)) {
+        std::cerr << "Failed to open D435i camera in streaming thread"
+                  << std::endl;
+      } else {
+        while (streaming_active.load() && !stop_requested.load()) {
+          rs2::frameset frames;
+          if (!rs_pipeline.poll_for_frames(&frames)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            continue;
+          }
+
+          cv::Mat side_by_side;
+          if (color_duplicate_mode) {
+            rs2::video_frame color = frames.get_color_frame();
+            if (!color) {
+              continue;
+            }
+            cv::Mat color_bgra = realSenseFrameToBgra(color);
+            side_by_side =
+                makeSideBySideFrame(color_bgra, color_bgra, config.width,
+                                    config.height);
+          } else {
+            rs2::video_frame left = frames.get_infrared_frame(1);
+            rs2::video_frame right = frames.get_infrared_frame(2);
+            if (!left || !right) {
+              continue;
+            }
+            cv::Mat left_bgra = realSenseFrameToBgra(left);
+            cv::Mat right_bgra = realSenseFrameToBgra(right);
+            side_by_side =
+                makeSideBySideFrame(left_bgra, right_bgra, config.width,
+                                    config.height);
+          }
+
+          if (encoding_enabled.load() &&
+              pushFrameToEncoder(appsrc, side_by_side, frame_id, config.fps)) {
+            frame_id++;
+          }
+        }
+        rs_pipeline.stop();
+      }
+#else
+      std::cerr << "RealSense support was not compiled into this binary"
+                << std::endl;
+#endif
     }
 
     std::cout << "Streaming loop ended, cleaning up..." << std::endl;
@@ -871,7 +1190,6 @@ void streamingThreadFunction() {
     gst_object_unref(appsrc);
     gst_object_unref(appsink);
     gst_object_unref(pipeline);
-    zed.close();
 
   } catch (const std::exception &e) {
     std::cerr << "Streaming thread error: " << e.what() << std::endl;

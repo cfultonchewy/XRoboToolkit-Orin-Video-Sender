@@ -65,9 +65,9 @@ make CAMERA_BACKENDS="zed realsense"
 # In the XRoboToolkit Unity/PICO app, select the `D435I` video source. The
 # headset sends the same OPEN_CAMERA protocol as ZED, with camera type `D435I`.
 
-# Bridge the existing Nvidia GR00T camera server to the headset. When the binary
-# is built with CAMERA_BACKENDS=groot_zmq, the `D435I` camera request from the
-# headset is routed to this bridge by default.
+# Bridge the existing Nvidia GR00T camera server to the headset. When built with
+# CAMERA_BACKENDS=groot_zmq, stock Pico app `ZED`/ZEDMINI requests and custom
+# `D435I` requests are routed to this bridge by default.
 ./OrinVideoSender --listen 192.168.1.153:13579 --groot-zmq tcp://127.0.0.1:5555
 
 # Direct-send the GR00T camera bridge without waiting for a headset request.

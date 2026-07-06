@@ -286,6 +286,13 @@ bool shouldUseGrootZmqCamera(const std::string &camera) {
     return true;
   }
 #endif
+#if !WITH_ZED
+  // The stock Pico app's ZEDMINI source sends camera type "ZED". In a
+  // GR00T-only build, treat that request as the ego-camera bridge.
+  if (isZedCamera(camera)) {
+    return true;
+  }
+#endif
 #endif
   return false;
 }
@@ -305,6 +312,11 @@ bool isSupportedCamera(const std::string &camera) {
   if (isGrootZmqCamera(camera) || isD435iCamera(camera)) {
     return true;
   }
+#if !WITH_ZED
+  if (isZedCamera(camera)) {
+    return true;
+  }
+#endif
 #endif
   return false;
 }
@@ -1520,7 +1532,7 @@ void streamingThreadFunction() {
     std::cout << "Starting " << config.camera << " streaming loop..."
               << std::endl;
 
-    if (isZedCamera(config.camera)) {
+    if (isZedCamera(config.camera) && !shouldUseGrootZmqCamera(config.camera)) {
 #if WITH_ZED
       sl::Camera zed;
       sl::InitParameters init_params;
@@ -1559,6 +1571,10 @@ void streamingThreadFunction() {
 #endif
     } else if (shouldUseGrootZmqCamera(config.camera)) {
 #if WITH_GROOT_ZMQ
+      std::cout << "Routing " << config.camera
+                << " request to GR00T ZMQ bridge at " << groot_zmq_endpoint
+                << std::endl;
+
       void *zmq_context = zmq_ctx_new();
       void *zmq_subscriber = nullptr;
 

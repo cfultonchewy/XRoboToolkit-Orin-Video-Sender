@@ -11,6 +11,7 @@ CXX = g++
 APP := OrinVideoSender
 CAMERA_BACKENDS ?= zed
 WITH_ZMQ ?= 0
+WITH_FFMPEG ?= 0
 
 ###############################################################################
 # WebCam
@@ -80,14 +81,18 @@ endif
 # Compiler flags
 CXXFLAGS := -Wall -Wextra -O2 -g
 
-# FFmpeg flags
+ifeq ($(WITH_FFMPEG),1)
+# Optional FFmpeg flags for legacy experimental sources.
 CXXFLAGS += $(shell pkg-config --cflags libavcodec libavformat libavutil libswscale libavdevice 2>/dev/null || echo "")
+endif
 
 # Library paths and libraries
 LDFLAGS :=
 
-# FFmpeg libraries (must come first to avoid conflicts)
-LDFLAGS += $(shell pkg-config --libs libavcodec libavformat libavutil libswscale libavdevice 2>/dev/null || echo "-lavcodec -lavformat -lavutil -lswscale -lavdevice")
+ifeq ($(WITH_FFMPEG),1)
+# Optional FFmpeg libraries for legacy experimental sources.
+LDFLAGS += $(shell pkg-config --libs libavcodec libavformat libavutil libswscale libavdevice 2>/dev/null || echo "")
+endif
 
 # Core libraries
 LDFLAGS += -lopencv_core -lopencv_imgproc -lopencv_videoio -lopencv_imgcodecs \

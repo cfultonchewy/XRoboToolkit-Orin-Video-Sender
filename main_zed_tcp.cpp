@@ -3,8 +3,10 @@
 #include <chrono>
 #include <condition_variable>
 #include <cctype>
+#include <cerrno>
 #include <csignal>
 #include <cstring>
+#include <cstdint>
 #include <gst/app/gstappsink.h>
 #include <gst/app/gstappsrc.h>
 #include <gst/gst.h>
@@ -26,12 +28,20 @@
 #define WITH_REALSENSE 0
 #endif
 
+#ifndef WITH_GROOT_ZMQ
+#define WITH_GROOT_ZMQ 0
+#endif
+
 #if WITH_ZED
 #include <sl/Camera.hpp>
 #endif
 
 #if WITH_REALSENSE
 #include <librealsense2/rs.hpp>
+#endif
+
+#if WITH_GROOT_ZMQ
+#include <zmq.h>
 #endif
 
 #include "network_helper.hpp"
@@ -230,6 +240,7 @@ std::unique_ptr<TCPServer> server_ptr;
 std::string send_to_server = "";
 int send_to_port = 0;
 std::string direct_camera_type = "ZED";
+std::string groot_zmq_endpoint = "tcp://127.0.0.1:5555";
 
 std::string uppercase(std::string value) {
   std::transform(value.begin(), value.end(), value.begin(),
@@ -257,6 +268,28 @@ bool isD435iColorMode(const std::string &camera) {
          normalized.find("RGB") != std::string::npos;
 }
 
+bool isGrootZmqCamera(const std::string &camera) {
+  const std::string normalized = uppercase(camera);
+  return normalized == "GROOT" || normalized == "GROOT_ZMQ" ||
+         normalized == "GR00T" || normalized == "GR00T_ZMQ";
+}
+
+bool shouldUseGrootZmqCamera(const std::string &camera) {
+#if WITH_GROOT_ZMQ
+  if (isGrootZmqCamera(camera)) {
+    return true;
+  }
+#if !WITH_REALSENSE
+  // Keep the existing Pico-side D435I source usable when this binary is built
+  // as a GR00T camera bridge instead of a direct RealSense client.
+  if (isD435iCamera(camera)) {
+    return true;
+  }
+#endif
+#endif
+  return false;
+}
+
 bool isSupportedCamera(const std::string &camera) {
 #if WITH_ZED
   if (isZedCamera(camera)) {
@@ -265,6 +298,11 @@ bool isSupportedCamera(const std::string &camera) {
 #endif
 #if WITH_REALSENSE
   if (isD435iCamera(camera)) {
+    return true;
+  }
+#endif
+#if WITH_GROOT_ZMQ
+  if (isGrootZmqCamera(camera) || isD435iCamera(camera)) {
     return true;
   }
 #endif
@@ -282,6 +320,12 @@ std::string supportedCameraNames() {
   }
   names += "D435I";
 #endif
+#if WITH_GROOT_ZMQ
+  if (!names.empty()) {
+    names += ", ";
+  }
+  names += "GROOT_ZMQ";
+#endif
   if (names.empty()) {
     names = "none";
   }
@@ -296,7 +340,7 @@ void applyDefaultCameraConfig(CameraRequestData &config,
   config.ip = send_to_server;
   config.port = send_to_port;
 
-  if (isD435iCamera(camera_type)) {
+  if (isD435iCamera(camera_type) || isGrootZmqCamera(camera_type)) {
     config.width = 1280;
     config.height = 480;
     config.fps = 30;
@@ -578,6 +622,382 @@ bool pushFrameToEncoder(GstElement *appsrc, const cv::Mat &frame,
 
   return true;
 }
+
+cv::Mat resizeImageTo(const cv::Mat &image, int width, int height) {
+  if (image.cols == width && image.rows == height) {
+    return image;
+  }
+
+  cv::Mat resized;
+  cv::resize(image, resized, cv::Size(width, height), 0, 0,
+             cv::INTER_LINEAR);
+  return resized;
+}
+
+cv::Mat makeDuplicatedSideBySideFrame(const cv::Mat &image, int output_width,
+                                      int output_height) {
+  const int eye_width = std::max(1, output_width / 2);
+  cv::Mat eye = resizeImageTo(image, eye_width, output_height);
+
+  cv::Mat side_by_side;
+  cv::hconcat(eye, eye, side_by_side);
+
+  if (side_by_side.cols != output_width || side_by_side.rows != output_height) {
+    return resizeImageTo(side_by_side, output_width, output_height);
+  }
+
+  return side_by_side;
+}
+
+#if WITH_GROOT_ZMQ
+uint16_t readBigEndian16(const uint8_t *data) {
+  return static_cast<uint16_t>((data[0] << 8) | data[1]);
+}
+
+uint32_t readBigEndian32(const uint8_t *data) {
+  return (static_cast<uint32_t>(data[0]) << 24) |
+         (static_cast<uint32_t>(data[1]) << 16) |
+         (static_cast<uint32_t>(data[2]) << 8) |
+         static_cast<uint32_t>(data[3]);
+}
+
+class MsgPackReader {
+public:
+  MsgPackReader(const uint8_t *data, size_t size)
+      : data_(data), size_(size), offset_(0) {}
+
+  bool readMapSize(uint32_t &count) {
+    uint8_t code;
+    if (!readByte(code)) {
+      return false;
+    }
+
+    if ((code & 0xF0) == 0x80) {
+      count = code & 0x0F;
+      return true;
+    }
+    if (code == 0xDE) {
+      if (!require(2)) {
+        return false;
+      }
+      count = readBigEndian16(data_ + offset_);
+      offset_ += 2;
+      return true;
+    }
+    if (code == 0xDF) {
+      if (!require(4)) {
+        return false;
+      }
+      count = readBigEndian32(data_ + offset_);
+      offset_ += 4;
+      return true;
+    }
+    return false;
+  }
+
+  bool readString(std::string &value) {
+    uint8_t code;
+    if (!readByte(code)) {
+      return false;
+    }
+
+    uint32_t length = 0;
+    if ((code & 0xE0) == 0xA0) {
+      length = code & 0x1F;
+    } else if (code == 0xD9) {
+      uint8_t len8;
+      if (!readByte(len8)) {
+        return false;
+      }
+      length = len8;
+    } else if (code == 0xDA) {
+      if (!require(2)) {
+        return false;
+      }
+      length = readBigEndian16(data_ + offset_);
+      offset_ += 2;
+    } else if (code == 0xDB) {
+      if (!require(4)) {
+        return false;
+      }
+      length = readBigEndian32(data_ + offset_);
+      offset_ += 4;
+    } else if (code == 0xC4) {
+      uint8_t len8;
+      if (!readByte(len8)) {
+        return false;
+      }
+      length = len8;
+    } else if (code == 0xC5) {
+      if (!require(2)) {
+        return false;
+      }
+      length = readBigEndian16(data_ + offset_);
+      offset_ += 2;
+    } else if (code == 0xC6) {
+      if (!require(4)) {
+        return false;
+      }
+      length = readBigEndian32(data_ + offset_);
+      offset_ += 4;
+    } else {
+      return false;
+    }
+
+    if (!require(length)) {
+      return false;
+    }
+    value.assign(reinterpret_cast<const char *>(data_ + offset_), length);
+    offset_ += length;
+    return true;
+  }
+
+  bool skip() {
+    uint8_t code;
+    if (!readByte(code)) {
+      return false;
+    }
+
+    if (code <= 0x7F || code >= 0xE0 || code == 0xC0 || code == 0xC2 ||
+        code == 0xC3) {
+      return true;
+    }
+
+    if ((code & 0xE0) == 0xA0) {
+      return skipBytes(code & 0x1F);
+    }
+    if ((code & 0xF0) == 0x90) {
+      return skipArray(code & 0x0F);
+    }
+    if ((code & 0xF0) == 0x80) {
+      return skipMap(code & 0x0F);
+    }
+
+    switch (code) {
+    case 0xCC:
+    case 0xD0:
+      return skipBytes(1);
+    case 0xCD:
+    case 0xD1:
+      return skipBytes(2);
+    case 0xCE:
+    case 0xD2:
+    case 0xCA:
+      return skipBytes(4);
+    case 0xCF:
+    case 0xD3:
+    case 0xCB:
+      return skipBytes(8);
+    case 0xC4:
+    case 0xD9: {
+      uint8_t length;
+      return readByte(length) && skipBytes(length);
+    }
+    case 0xC5:
+    case 0xDA: {
+      if (!require(2)) {
+        return false;
+      }
+      uint16_t length = readBigEndian16(data_ + offset_);
+      offset_ += 2;
+      return skipBytes(length);
+    }
+    case 0xC6:
+    case 0xDB: {
+      if (!require(4)) {
+        return false;
+      }
+      uint32_t length = readBigEndian32(data_ + offset_);
+      offset_ += 4;
+      return skipBytes(length);
+    }
+    case 0xDC: {
+      if (!require(2)) {
+        return false;
+      }
+      uint16_t count = readBigEndian16(data_ + offset_);
+      offset_ += 2;
+      return skipArray(count);
+    }
+    case 0xDD: {
+      if (!require(4)) {
+        return false;
+      }
+      uint32_t count = readBigEndian32(data_ + offset_);
+      offset_ += 4;
+      return skipArray(count);
+    }
+    case 0xDE: {
+      if (!require(2)) {
+        return false;
+      }
+      uint16_t count = readBigEndian16(data_ + offset_);
+      offset_ += 2;
+      return skipMap(count);
+    }
+    case 0xDF: {
+      if (!require(4)) {
+        return false;
+      }
+      uint32_t count = readBigEndian32(data_ + offset_);
+      offset_ += 4;
+      return skipMap(count);
+    }
+    default:
+      return false;
+    }
+  }
+
+private:
+  bool require(size_t bytes) const { return offset_ + bytes <= size_; }
+
+  bool readByte(uint8_t &value) {
+    if (!require(1)) {
+      return false;
+    }
+    value = data_[offset_++];
+    return true;
+  }
+
+  bool skipBytes(size_t bytes) {
+    if (!require(bytes)) {
+      return false;
+    }
+    offset_ += bytes;
+    return true;
+  }
+
+  bool skipArray(uint32_t count) {
+    for (uint32_t i = 0; i < count; ++i) {
+      if (!skip()) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool skipMap(uint32_t count) {
+    for (uint32_t i = 0; i < count; ++i) {
+      if (!skip() || !skip()) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  const uint8_t *data_;
+  size_t size_;
+  size_t offset_;
+};
+
+bool extractGrootEgoViewBase64(const uint8_t *data, size_t size,
+                               std::string &base64_jpeg) {
+  MsgPackReader reader(data, size);
+  uint32_t top_count = 0;
+  if (!reader.readMapSize(top_count)) {
+    return false;
+  }
+
+  for (uint32_t i = 0; i < top_count; ++i) {
+    std::string key;
+    if (!reader.readString(key)) {
+      return false;
+    }
+
+    if (key != "images") {
+      if (!reader.skip()) {
+        return false;
+      }
+      continue;
+    }
+
+    uint32_t images_count = 0;
+    if (!reader.readMapSize(images_count)) {
+      return false;
+    }
+
+    for (uint32_t j = 0; j < images_count; ++j) {
+      std::string image_key;
+      if (!reader.readString(image_key)) {
+        return false;
+      }
+
+      if (image_key == "ego_view") {
+        return reader.readString(base64_jpeg);
+      }
+
+      if (!reader.skip()) {
+        return false;
+      }
+    }
+  }
+
+  return false;
+}
+
+std::vector<uint8_t> decodeBase64(const std::string &input) {
+  static const int8_t table[256] = {
+      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 62, -1, -1, -1, 63,
+      52, 53, 54, 55, 56, 57, 58, 59, 60, 61, -1, -1, -1, -2, -1, -1,
+      -1, 0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11, 12, 13, 14,
+      15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, -1, -1, -1, -1, -1,
+      -1, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
+      41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, -1, -1, -1, -1, -1,
+      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+
+  std::vector<uint8_t> output;
+  output.reserve((input.size() * 3) / 4);
+
+  int value = 0;
+  int bits = -8;
+  for (unsigned char c : input) {
+    if (std::isspace(c)) {
+      continue;
+    }
+    if (c == '=') {
+      break;
+    }
+
+    int8_t decoded = table[c];
+    if (decoded < 0) {
+      throw std::runtime_error("Invalid base64 character in GR00T frame");
+    }
+
+    value = (value << 6) + decoded;
+    bits += 6;
+    if (bits >= 0) {
+      output.push_back(static_cast<uint8_t>((value >> bits) & 0xFF));
+      bits -= 8;
+    }
+  }
+
+  return output;
+}
+
+cv::Mat decodeGrootZmqFrame(const uint8_t *data, size_t size) {
+  std::string base64_jpeg;
+  if (!extractGrootEgoViewBase64(data, size, base64_jpeg)) {
+    throw std::runtime_error("Could not find images.ego_view in GR00T frame");
+  }
+
+  std::vector<uint8_t> jpeg_bytes = decodeBase64(base64_jpeg);
+  cv::Mat decoded = cv::imdecode(jpeg_bytes, cv::IMREAD_COLOR);
+  if (decoded.empty()) {
+    throw std::runtime_error("Failed to JPEG-decode GR00T ego_view frame");
+  }
+
+  return decoded;
+}
+#endif
 
 #if WITH_REALSENSE
 cv::Mat realSenseFrameToBgra(const rs2::video_frame &frame) {
@@ -921,6 +1341,8 @@ int main(int argc, char *argv[]) {
       send_to_port = std::stoi(argv[++i]);
     } else if (arg == "--camera" && i + 1 < argc) {
       direct_camera_type = argv[++i];
+    } else if (arg == "--groot-zmq" && i + 1 < argc) {
+      groot_zmq_endpoint = argv[++i];
     } else if (arg == "--help") {
       std::cout << "Usage: " << argv[0] << " [options]\n";
       std::cout << "Options:\n";
@@ -932,12 +1354,17 @@ int main(int argc, char *argv[]) {
       std::cout << "  --port PORT    Server port\n";
       std::cout << "  --camera TYPE  Direct-send camera type. Built backends: "
                 << supportedCameraNames() << "\n";
+      std::cout << "  --groot-zmq ENDPOINT  GR00T ZMQ camera endpoint "
+                   "(default: tcp://127.0.0.1:5555)\n";
       std::cout << "  --help         Show this help message\n";
       std::cout << "Examples:\n";
       std::cout << "  " << argv[0]
                 << " --listen 192.168.1.153:13579\n";
       std::cout << "  " << argv[0]
                 << " --send --camera D435I --server 192.168.1.176 --port 12345\n";
+      std::cout << "  " << argv[0]
+                << " --send --camera GROOT_ZMQ --groot-zmq tcp://127.0.0.1:5555 "
+                   "--server 192.168.1.176 --port 12345\n";
       return 0;
     }
   }
@@ -1129,6 +1556,83 @@ void streamingThreadFunction() {
       }
 #else
       std::cerr << "ZED support was not compiled into this binary" << std::endl;
+#endif
+    } else if (shouldUseGrootZmqCamera(config.camera)) {
+#if WITH_GROOT_ZMQ
+      void *zmq_context = zmq_ctx_new();
+      void *zmq_subscriber = nullptr;
+
+      if (!zmq_context) {
+        std::cerr << "Failed to create GR00T ZMQ context" << std::endl;
+      } else {
+        zmq_subscriber = zmq_socket(zmq_context, ZMQ_SUB);
+      }
+
+      if (!zmq_subscriber) {
+        std::cerr << "Failed to create GR00T ZMQ subscriber" << std::endl;
+      } else {
+        int conflate = 1;
+        int receive_timeout_ms = 1000;
+        zmq_setsockopt(zmq_subscriber, ZMQ_SUBSCRIBE, "", 0);
+        zmq_setsockopt(zmq_subscriber, ZMQ_CONFLATE, &conflate,
+                       sizeof(conflate));
+        zmq_setsockopt(zmq_subscriber, ZMQ_RCVTIMEO, &receive_timeout_ms,
+                       sizeof(receive_timeout_ms));
+
+        if (zmq_connect(zmq_subscriber, groot_zmq_endpoint.c_str()) != 0) {
+          std::cerr << "Failed to connect to GR00T ZMQ endpoint "
+                    << groot_zmq_endpoint << ": "
+                    << zmq_strerror(zmq_errno()) << std::endl;
+        } else {
+          std::cout << "Connected to GR00T ZMQ camera stream at "
+                    << groot_zmq_endpoint << std::endl;
+
+          while (streaming_active.load() && !stop_requested.load()) {
+            zmq_msg_t message;
+            zmq_msg_init(&message);
+            int received = zmq_msg_recv(&message, zmq_subscriber, 0);
+
+            if (received < 0) {
+              zmq_msg_close(&message);
+              if (zmq_errno() == EAGAIN) {
+                continue;
+              }
+              std::cerr << "GR00T ZMQ receive error: "
+                        << zmq_strerror(zmq_errno()) << std::endl;
+              break;
+            }
+
+            try {
+              cv::Mat ego_view = decodeGrootZmqFrame(
+                  static_cast<const uint8_t *>(zmq_msg_data(&message)),
+                  zmq_msg_size(&message));
+              cv::Mat side_by_side = makeDuplicatedSideBySideFrame(
+                  ego_view, config.width, config.height);
+
+              if (encoding_enabled.load() &&
+                  pushFrameToEncoder(appsrc, side_by_side, frame_id,
+                                     config.fps)) {
+                frame_id++;
+              }
+            } catch (const std::exception &e) {
+              std::cerr << "Failed to decode GR00T ZMQ frame: " << e.what()
+                        << std::endl;
+            }
+
+            zmq_msg_close(&message);
+          }
+        }
+      }
+
+      if (zmq_subscriber) {
+        zmq_close(zmq_subscriber);
+      }
+      if (zmq_context) {
+        zmq_ctx_destroy(zmq_context);
+      }
+#else
+      std::cerr << "GR00T ZMQ support was not compiled into this binary"
+                << std::endl;
 #endif
     } else if (isD435iCamera(config.camera)) {
 #if WITH_REALSENSE

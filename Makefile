@@ -66,6 +66,13 @@ else
 CPPFLAGS += -DWITH_REALSENSE=0
 endif
 
+ifneq (,$(findstring groot_zmq,$(CAMERA_BACKENDS)))
+CPPFLAGS += -DWITH_GROOT_ZMQ=1 \
+	$(shell pkg-config --cflags libzmq 2>/dev/null || echo "")
+else
+CPPFLAGS += -DWITH_GROOT_ZMQ=0
+endif
+
 ifneq ($(WITH_ZMQ),0)
 CPPFLAGS += $(shell pkg-config --cflags libzmq 2>/dev/null || echo "")
 endif
@@ -97,6 +104,10 @@ endif
 
 ifneq (,$(findstring realsense,$(CAMERA_BACKENDS)))
 LDFLAGS += $(shell pkg-config --libs realsense2 2>/dev/null || echo "-lrealsense2")
+endif
+
+ifneq (,$(findstring groot_zmq,$(CAMERA_BACKENDS)))
+LDFLAGS += $(shell pkg-config --libs libzmq 2>/dev/null || echo "-lzmq")
 endif
 
 # GStreamer libraries
